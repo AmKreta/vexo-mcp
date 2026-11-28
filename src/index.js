@@ -101,7 +101,8 @@ async function run(method, params = {}, toolId) {
               },
             ]
           : []),
-        { type: 'text', text: JSON.stringify(body, null, 2) },
+        // a command that answers nothing still needs text: JSON.stringify(undefined) is undefined
+        { type: 'text', text: JSON.stringify(body ?? null, null, 2) },
       ],
     };
   } catch (err) {
