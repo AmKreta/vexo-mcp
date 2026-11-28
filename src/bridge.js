@@ -136,6 +136,10 @@ export class EditorBridge {
       if (!request || request.client !== client) {
         return;
       }
+      // a long command (batch_edit) says it is still working: not its answer, which comes later
+      if (message.type === 'progress') {
+        return;
+      }
       this.pending.delete(message.id);
       clearTimeout(request.timer);
       if (message.error) {
