@@ -89,6 +89,23 @@ test('registers only the core plus skill wrappers and validates dynamic calls', 
     assert.match(unknown.content[0].text, /search_media \(skill: media\)/);
     assert.match(unknown.content[0].text, /get_document \(core \(always loaded\)\)/);
 
+    // a near miss leads with the closest names, then the full list
+    const nearMiss = await client.callTool({
+      name: 'call_tool',
+      arguments: { name: 'update_audioclip', args: {} },
+    });
+    assert.equal(nearMiss.isError, true);
+    assert.match(nearMiss.content[0].text, /^Unknown tool "update_audioclip"\. Did you mean update_audio_clip/);
+    assert.match(nearMiss.content[0].text, /Valid tools and their skills: /);
+
+    // an alias runs the tool it means (here its validation answers, as remove_page)
+    const alias = await client.callTool({
+      name: 'call_tool',
+      arguments: { name: 'delete_page', args: { index: 'first' } },
+    });
+    assert.equal(alias.isError, true);
+    assert.match(alias.content[0].text, /^Invalid remove_page arguments/);
+
     const valid = await client.callTool({
       name: 'call_tool',
       arguments: { name: 'get_document', args: {} },

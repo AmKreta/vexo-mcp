@@ -29,6 +29,12 @@ export const SLOW_METHOD_TIMEOUTS = {
   getMediaFile: 60000,
   uploadMediaFile: 60000,
   batchEdit: 60000,
+  // these wait for 3D scenes to finish building (model + script setup) before answering
+  set3dScript: 2 * 60000,
+  inspect3dShape: 2 * 60000,
+  renderFrames: 5 * 60000,
+  checkFraming: 3 * 60000,
+  getUserImages: 30000,
 };
 
 /**

@@ -10,6 +10,8 @@ import {
   searchSkills,
   SKILL_NAME_HINT,
   newGuideState,
+  resolveToolAlias,
+  suggestToolNames,
   toolGuidance,
   briefGuidance,
   toolSchema,
@@ -159,12 +161,17 @@ function unknownToolResult(name) {
     if (coreNames.has(tool.name)) memberships.push('core (always loaded)');
     return `${tool.name} (${memberships.join(', ') || 'unassigned'})`;
   });
+  const suggestions = suggestToolNames(
+    String(name),
+    mcpTools.map((tool) => tool.name),
+  );
+  const didYouMean = suggestions.length ? ` Did you mean ${suggestions.join(', ')}?` : '';
   return {
     isError: true,
     content: [
       {
         type: 'text',
-        text: `Unknown tool "${name}". Valid tools and their skills: ${available.join(', ')}.`,
+        text: `Unknown tool "${name}".${didYouMean} Valid tools and their skills: ${available.join(', ')}.`,
       },
     ],
   };
@@ -313,8 +320,12 @@ const handlers = {
   search_skills: async ({ query, limit }) => ({
     content: [{ type: 'text', text: JSON.stringify(searchSkills(query, limit)) }],
   }),
-  call_tool: async ({ name, args = {} }, state) => {
-    if (!mcpTools.some((candidate) => candidate.name === name)) return unknownToolResult(name);
+  call_tool: async ({ name: asked, args = {} }, state) => {
+    // common guesses (delete_page, remove_shapes) run the tool they mean
+    const name = resolveToolAlias(asked, (target) =>
+      mcpTools.some((candidate) => candidate.name === target),
+    );
+    if (!mcpTools.some((candidate) => candidate.name === name)) return unknownToolResult(asked);
     const parsed = validateToolArgs(name, 'mcp', args);
     if (!parsed.success) return invalidArgsResult(name, parsed.error.issues);
     if (name === 'batch_edit') {
@@ -324,7 +335,13 @@ const handlers = {
     const def = mcpTools.find((candidate) => candidate.name === name);
     if (!def) return unknownToolResult(name);
     const result = await (handlers[name] ?? ((input) => run(def.method, input, name)))(parsed.data);
-    return withGuidance(result, name, parsed.data, state, `Tool ${name} result.`);
+    return withGuidance(
+      result,
+      name,
+      parsed.data,
+      state,
+      name === asked ? `Tool ${name} result.` : `Tool ${name} result (called as ${asked}).`,
+    );
   },
 };
 for (const { name, method, ...config } of coreMcpTools) {
