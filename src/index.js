@@ -61,8 +61,9 @@ const server = { registerTool: (...registration) => toolRegistrations.push(regis
 function createServer() {
   const mcp = new McpServer(SERVER_INFO, SERVER_OPTIONS);
   const loadedSkills = new Set();
-  // per client session: loaded skills, and the guide's notes and review counter
-  const state = { loadedSkills, guide: newGuideState(loadedSkills) };
+  // per client session: loaded skills, the guide's notes and review counter, and which index
+  // search offered each skill (so a load is counted against its search)
+  const state = { loadedSkills, guide: newGuideState(loadedSkills), offered: new Map() };
   for (const [name, config, handler] of toolRegistrations) {
     // a tool without an input schema is called with only the request context, not arguments
     mcp.registerTool(name, config, (...call) =>
@@ -190,6 +191,35 @@ function batchEditErrorResult(problem) {
   };
 }
 
+/**
+ * How long a skill search or load waits for the index before the bundled skills answer instead.
+ * Short, since the editor runs one command at a time: a search behind a long export falls back.
+ */
+const SKILL_INDEX_TIMEOUT_MS = Number(process.env.MCP_SKILL_INDEX_TIMEOUT_MS || 8000);
+
+const textResult = (value) => ({ content: [{ type: 'text', text: JSON.stringify(value) }] });
+
+/**
+ * Asks the skill index (the AI service's /api/ai/skills, on Postgres with pgvector) through the
+ * editor tab, which calls it as the signed-in user: this server has no sign-in of its own. The
+ * index finds by meaning as well as keywords and holds the user's own skills (my/…).
+ * { ok: true, value } with an answer; { ok: false, notFound?, reason } when there is no editor,
+ * an editor older than this server, no AI service, or an index that isn't ready.
+ */
+async function askSkillIndex(method, params) {
+  if (!bridge.status().connectedTabs) return { ok: false, reason: 'no editor tab is connected' };
+  try {
+    const value = await bridge.call(method, params, { timeoutMs: SKILL_INDEX_TIMEOUT_MS });
+    if (value && typeof value === 'object' && value.index === true) return { ok: true, value };
+    return { ok: false, reason: 'the skill index is not ready' };
+  } catch (err) {
+    return { ok: false, notFound: /no skill called/i.test(err.message), reason: err.message };
+  }
+}
+
+const MY_PREFIX = 'my/';
+const DESIGN_PREFIX = 'design/';
+
 // Each tool is defined once in @vexo/editor-tools, for both this server and the in-app assistant.
 // Most forward to the editor command named by `method`; these have their own handlers.
 const handlers = {
@@ -299,9 +329,38 @@ const handlers = {
     if (problem) return batchEditErrorResult(problem);
     return run('batchEdit', args, 'batch_edit');
   },
-  load_skill: async ({ name }, state) => {
-    if (state.loadedSkills.has(name)) {
+  load_skill: async ({ name, sections }, state) => {
+    const key = sections?.length ? `${name}#${sections.join(',')}` : name;
+    if (state.loadedSkills.has(name) || state.loadedSkills.has(key)) {
       return { content: [{ type: 'text', text: `Skill ${name} is already loaded.` }] };
+    }
+    const own = name.startsWith(MY_PREFIX);
+    // the user's own skills, and parts of a design skill, come from the index; editor areas and
+    // whole design skills from the bundled catalog (which has them all)
+    if (own || (sections?.length && name.startsWith(DESIGN_PREFIX))) {
+      const found = await askSkillIndex('loadSkillIndex', {
+        name,
+        ...(sections?.length ? { sections } : {}),
+        ...state.offered.get(name),
+      });
+      if (found.ok) {
+        const { index: _index, ...skill } = found.value;
+        state.loadedSkills.add(key);
+        return textResult(skill);
+      }
+      if (own)
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: found.notFound
+                ? `The user has no skill called ${name.slice(MY_PREFIX.length)}. search_skills finds their skills (results marked mine).`
+                : `The user's own skills (my/…) come from the skill index, which is unavailable (${found.reason}). Use the built-in skills meanwhile.`,
+            },
+          ],
+        };
+      // a design skill's parts with no index: the bundled catalog loads it whole
     }
     const skill = loadSkill(name, 'mcp');
     if (!skill)
@@ -315,11 +374,34 @@ const handlers = {
         ],
       };
     state.loadedSkills.add(name);
-    return { content: [{ type: 'text', text: JSON.stringify(skill) }] };
+    // the index counts design skills served from the bundled copy too (never waits on it)
+    if (name.startsWith(DESIGN_PREFIX) && bridge.status().connectedTabs)
+      bridge
+        .call('recordSkillLoad', { name, ...state.offered.get(name) }, { timeoutMs: SKILL_INDEX_TIMEOUT_MS })
+        .catch(() => undefined);
+    return textResult(skill);
   },
-  search_skills: async ({ query, limit }) => ({
-    content: [{ type: 'text', text: JSON.stringify(searchSkills(query, limit)) }],
-  }),
+  search_skills: async ({ query, limit }, state) => {
+    const found = await askSkillIndex('searchSkillIndex', { query, limit: Math.min(limit ?? 5, 20) });
+    if (!found.ok) return textResult(searchSkills(query, limit));
+    const { searchId, results = [] } = found.value;
+    const hits = results.map(({ score: _score, ref, ...hit }, i) => {
+      if (searchId) state.offered.set(ref, { searchId, rank: i + 1 });
+      return { load: ref, ...hit };
+    });
+    // editor areas (tool guides) aren't in the index: the bundled search finds those
+    const areas = searchSkills(query, 3).results.filter(
+      (hit) => !String(hit.load).startsWith(DESIGN_PREFIX),
+    );
+    return textResult({
+      query,
+      results: hits,
+      ...(areas.length ? { editorAreas: areas } : {}),
+      note: hits.length
+        ? 'match is the passage that fit best. load_skill({ name, sections: [match.section] }) loads that part; leave sections out for the whole guide. mine marks the user\'s own skills.'
+        : 'No match. load_skill("design") lists every design and profession category.',
+    });
+  },
   call_tool: async ({ name: asked, args = {} }, state) => {
     // common guesses (delete_page, remove_shapes) run the tool they mean
     const name = resolveToolAlias(asked, (target) =>
@@ -361,7 +443,17 @@ server.registerTool(
   {
     title: 'Load editor skill',
     description: "Load one area's guidance and member schemas.",
-    inputSchema: { name: z.string().min(1).describe(SKILL_NAME_HINT) },
+    inputSchema: {
+      name: z
+        .string()
+        .min(1)
+        .describe(`${SKILL_NAME_HINT}; or my/<name> for the user's own skills (search_skills marks them mine)`),
+      sections: z
+        .array(z.string().min(1))
+        .max(20)
+        .optional()
+        .describe('Only these sections of a design/ or my/ skill, e.g. [match.section] from search_skills'),
+    },
   },
   handlers.load_skill,
 );
@@ -370,7 +462,7 @@ server.registerTool(
   {
     title: 'Search skills',
     description:
-      'Find skills by keyword: editor areas plus design, craft and profession guidance (e.g. "thumbnail", "lesson plan", "ducking"). Returns names to pass to load_skill.',
+      'Find skills by meaning and keyword: editor areas, design, craft and profession guidance, and the user\'s own skills (e.g. "thumbnail", "lesson plan", "ducking"). Returns names to pass to load_skill.',
     inputSchema: {
       query: z.string().min(2),
       limit: z.number().int().min(1).max(30).optional(),
